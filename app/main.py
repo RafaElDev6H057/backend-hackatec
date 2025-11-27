@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from sqlmodel import Session
 from app.database import create_db_and_tables, engine # Ajuste de import
 from app.services.sync_service import sincronizar_datos
-from app.routers import dashboard, evaluacion # <--- IMPORTAR
+from app.routers import dashboard, evaluacion, solicitudes # <--- IMPORTAR
 
 app = FastAPI(title="e-Apoyo Hackatec Backend")
 
@@ -24,6 +24,7 @@ def on_startup():
 
 app.include_router(dashboard.router)
 app.include_router(evaluacion.router) # <--- REGISTRAR
+app.include_router(solicitudes.router)
 
 @app.get("/")
 def read_root():
