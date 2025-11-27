@@ -217,15 +217,29 @@ def dictaminar_solicitud(dictamen: DictamenRequest, db: Session = Depends(get_db
 @router.post("/seleccion-final/{apoyo_id}")
 def ejecutar_seleccion_final(apoyo_id: str, db: Session = Depends(get_db)):
     """
-    Selecciona los 10 mejores candidatos APROBADOS para un curso específico.
-    Los candidatos se ordenan por match_score descendente.
-    
-    Cumple con RF4: Regla de Capacidad (máximo 10 lugares por curso).
+    Selecciona los mejores candidatos APROBADOS para un curso específico.
     """
     # Verificar que el curso existe
     apoyo = db.get(Apoyo, apoyo_id)
     if not apoyo:
         raise HTTPException(404, f"Curso con ID '{apoyo_id}' no encontrado")
+    
+    # ✅ VALIDACIÓN: Verificar si ya hay seleccionados
+    statement_ya_seleccionados = select(Solicitud).where(
+        Solicitud.apoyo_id == apoyo_id,
+        Solicitud.estado == EstadoSolicitud.SELECCIONADA
+    )
+    ya_seleccionados = db.exec(statement_ya_seleccionados).all()
+    
+    if len(ya_seleccionados) > 0:
+        return {
+            "mensaje": f"⚠️ Este curso ya tiene {len(ya_seleccionados)} candidatos seleccionados",
+            "curso_nombre": apoyo.nombre,
+            "ya_seleccionados": len(ya_seleccionados),
+            "capacidad_maxima": apoyo.capacidad,
+            "lugares_disponibles": apoyo.capacidad - len(ya_seleccionados),
+            "advertencia": "Si continúas, se seleccionarán MÁS candidatos (puede exceder capacidad)"
+        }
     
     # Buscar todas las solicitudes APROBADAS para este curso
     statement = select(Solicitud).where(
@@ -240,12 +254,20 @@ def ejecutar_seleccion_final(apoyo_id: str, db: Session = Depends(get_db)):
             "seleccionados": 0
         }
     
+    # ✅ CALCULAR: Lugares disponibles
+    lugares_disponibles = apoyo.capacidad - len(ya_seleccionados)
+    
+    if lugares_disponibles <= 0:
+        raise HTTPException(
+            400, 
+            f"El curso '{apoyo.nombre}' ya alcanzó su capacidad máxima de {apoyo.capacidad} lugares"
+        )
+    
     # Ordenar por score descendente (mejores primero)
     candidatos_ordenados = sorted(candidatos, key=lambda x: x.match_score, reverse=True)
     
-    # Tomar solo los primeros 10 (o menos si no hay tantos)
-    capacidad = apoyo.capacidad  # Por defecto: 10
-    seleccionados = candidatos_ordenados[:capacidad]
+    # ✅ TOMAR SOLO LOS LUGARES DISPONIBLES (no toda la capacidad)
+    seleccionados = candidatos_ordenados[:lugares_disponibles]
     
     # Cambiar estado a SELECCIONADA
     for sol in seleccionados:
@@ -258,7 +280,7 @@ def ejecutar_seleccion_final(apoyo_id: str, db: Session = Depends(get_db)):
             estado_anterior=estado_anterior.value,
             estado_nuevo=EstadoSolicitud.SELECCIONADA.value,
             responsable="SISTEMA_SELECCION",
-            comentario=f"Seleccionado en Top {capacidad}. Score: {sol.match_score}"
+            comentario=f"Seleccionado en Top {apoyo.capacidad}. Score: {sol.match_score}"
         )
         
         db.add(sol)
@@ -277,16 +299,24 @@ def ejecutar_seleccion_final(apoyo_id: str, db: Session = Depends(get_db)):
         for i, s in enumerate(seleccionados)
     ]
     
+    # ✅ CALCULAR lugares restantes DESPUÉS de la selección
+    lugares_restantes = apoyo.capacidad - (len(ya_seleccionados) + len(seleccionados))
+    
     return {
-        "mensaje": f"Proceso de selección cerrado para '{apoyo.nombre}'",
+        "mensaje": f"Proceso de selección completado para '{apoyo.nombre}'",
         "curso_id": apoyo_id,
         "curso_nombre": apoyo.nombre,
-        "capacidad_maxima": capacidad,
+        "capacidad_maxima": apoyo.capacidad,
+        "ya_seleccionados_antes": len(ya_seleccionados),
+        "nuevos_seleccionados": len(seleccionados),
+        "total_seleccionados_ahora": len(ya_seleccionados) + len(seleccionados),
+        "lugares_restantes": lugares_restantes,
+        "estado_inscripcion": "CERRADO" if lugares_restantes <= 0 else "ABIERTO",
         "total_candidatos_aprobados": len(candidatos),
-        "seleccionados": len(seleccionados),
         "score_corte": seleccionados[-1].match_score if seleccionados else 0,
         "lista_seleccionados": lista_seleccionados
     }
+
 
 
 # ============================================================
@@ -480,14 +510,42 @@ def obtener_historial(solicitud_id: str, db: Session = Depends(get_db)):
 @router.get("/apoyos")
 def listar_apoyos(db: Session = Depends(get_db)):
     """
-    Lista todos los cursos/certificaciones disponibles.
+    Lista todos los cursos/certificaciones disponibles con lugares disponibles.
     """
     statement = select(Apoyo)
     apoyos = db.exec(statement).all()
     
+    # ✅ AGREGAR: Calcular lugares disponibles para cada curso
+    resultado = []
+    for apoyo in apoyos:
+        # Contar cuántos están seleccionados en este curso
+        statement_seleccionados = select(Solicitud).where(
+            Solicitud.apoyo_id == apoyo.id,
+            Solicitud.estado == EstadoSolicitud.SELECCIONADA
+        )
+        seleccionados = len(db.exec(statement_seleccionados).all())
+        
+        # Calcular lugares disponibles
+        lugares_disponibles = apoyo.capacidad - seleccionados
+        
+        resultado.append({
+            "id": apoyo.id,
+            "nombre": apoyo.nombre,
+            "desc": apoyo.desc,
+            "prerrequisitos": apoyo.prerrequisitos,
+            "keywords": apoyo.keywords,
+            "tipo": apoyo.tipo,
+            "capacidad_maxima": apoyo.capacidad,  # ✅ Siempre 10
+            "capacidad_actual": lugares_disponibles,  # ✅ NUEVO
+            "lugares_disponibles": lugares_disponibles,  # ✅ Alias
+            "seleccionados": seleccionados,
+            "estado_inscripcion": "CERRADO" if lugares_disponibles <= 0 else "ABIERTO",
+            "created_at": apoyo.created_at.isoformat() if apoyo.created_at else None
+        })
+    
     return {
-        "total": len(apoyos),
-        "apoyos": apoyos
+        "total": len(resultado),
+        "apoyos": resultado
     }
 
 
@@ -514,11 +572,7 @@ def obtener_apoyo(apoyo_id: str, db: Session = Depends(get_db)):
 @router.get("/apoyos/{apoyo_id}/estadisticas")
 def estadisticas_apoyo(apoyo_id: str, db: Session = Depends(get_db)):
     """
-    Obtiene estadísticas completas de un curso:
-    - Total de solicitudes
-    - Distribución por estado
-    - Lugares disponibles
-    - Score promedio de candidatos
+    Obtiene estadísticas completas de un curso.
     """
     apoyo = db.get(Apoyo, apoyo_id)
     if not apoyo:
@@ -538,20 +592,21 @@ def estadisticas_apoyo(apoyo_id: str, db: Session = Depends(get_db)):
     scores = [s.match_score for s in todas if s.match_score > 0]
     score_promedio = round(sum(scores) / len(scores), 2) if scores else 0
     
-    # Lugares disponibles
+    # ✅ AGREGAR: Lugares disponibles
     seleccionados = por_estado.get(EstadoSolicitud.SELECCIONADA.value, 0)
     lugares_disponibles = apoyo.capacidad - seleccionados
     
     return {
         "apoyo_id": apoyo_id,
         "nombre_curso": apoyo.nombre,
-        "capacidad_maxima": apoyo.capacidad,
+        "capacidad_maxima": apoyo.capacidad,  # ✅ Siempre 10
+        "capacidad_actual": lugares_disponibles,  # ✅ NUEVO: Lugares que quedan
         "total_solicitudes": len(todas),
         "por_estado": por_estado,
         "score_promedio": score_promedio,
         "seleccionados": seleccionados,
-        "lugares_disponibles": lugares_disponibles,
-        "estado_inscripcion": "CERRADO" if lugares_disponibles == 0 else "ABIERTO"
+        "lugares_disponibles": lugares_disponibles,  # ✅ Repetido para claridad
+        "estado_inscripcion": "CERRADO" if lugares_disponibles <= 0 else "ABIERTO"
     }
 
 # app/routers/evaluacion.py (agregar este endpoint)

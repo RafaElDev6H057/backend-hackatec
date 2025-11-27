@@ -1,8 +1,8 @@
 .venv
 .env
-database.db
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 .Python
+hackatec.db
